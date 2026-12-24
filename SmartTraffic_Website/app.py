@@ -131,19 +131,127 @@ def download_drive_model(file_id: str, refresh_key: int = 0) -> tuple[str, str]:
     return str(target), digest
 
 
-def prediction_counts(result, names: dict[int, str]) -> tuple[Counter, list[dict[str, float]]]:
+def class_aware_nms(detections: list[dict[str, Any]], iou_threshold: float = 0.45) -> list[dict[str, Any]]:
+    """Remove duplicate detections produced by overlapping image tiles."""
+    kept: list[dict[str, Any]] = []
+    for class_id in sorted({int(d["class_id"]) for d in detections}):
+        candidates = [d for d in detections if int(d["class_id"]) == class_id]
+        candidates.sort(key=lambda d: float(d["confidence"]), reverse=True)
+        while candidates:
+            best = candidates.pop(0)
+            kept.append(best)
+            bx1, by1, bx2, by2 = best["box"]
+            remaining = []
+            for item in candidates:
+                x1, y1, x2, y2 = item["box"]
+                ix1, iy1 = max(bx1, x1), max(by1, y1)
+                ix2, iy2 = min(bx2, x2), min(by2, y2)
+                iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+                intersection = iw * ih
+                area_best = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+                area_item = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+                union = area_best + area_item - intersection
+                iou = intersection / union if union > 0 else 0.0
+                if iou < iou_threshold:
+                    remaining.append(item)
+            candidates = remaining
+    return sorted(kept, key=lambda d: float(d["confidence"]), reverse=True)
+
+
+def image_tile_starts(length: int, tile_size: int, overlap: float) -> list[int]:
+    if length <= tile_size:
+        return [0]
+    stride = max(1, int(tile_size * (1.0 - overlap)))
+    starts = list(range(0, max(1, length - tile_size + 1), stride))
+    final_start = length - tile_size
+    if not starts or starts[-1] != final_start:
+        starts.append(final_start)
+    return sorted(set(starts))
+
+
+def predict_image_with_tiles(
+    model: YOLO,
+    image_rgb: np.ndarray,
+    names: dict[int, str],
+    conf: float,
+    use_tiles: bool = True,
+    tile_size: int = 768,
+    tile_overlap: float = 0.25,
+    full_image_size: int = 960,
+    tile_inference_size: int = 640,
+) -> tuple[np.ndarray, Counter, list[dict[str, Any]], int]:
+    """Run whole-image or overlapping-tile inference and merge boxes to original coordinates."""
+    height, width = image_rgb.shape[:2]
+    detections: list[dict[str, Any]] = []
+    tile_count = 0
+
+    if not use_tiles:
+        result = model.predict(
+            image_rgb, conf=conf, imgsz=full_image_size, verbose=False
+        )[0]
+        tile_count = 1
+        if result.boxes is not None and len(result.boxes):
+            xyxy = result.boxes.xyxy.cpu().numpy()
+            classes = result.boxes.cls.int().cpu().tolist()
+            confidences = result.boxes.conf.cpu().tolist()
+            for box, class_id, confidence in zip(xyxy, classes, confidences):
+                detections.append({
+                    "box": [float(v) for v in box],
+                    "class_id": int(class_id),
+                    "confidence": float(confidence),
+                })
+    else:
+        xs = image_tile_starts(width, tile_size, tile_overlap)
+        ys = image_tile_starts(height, tile_size, tile_overlap)
+        for top in ys:
+            for left in xs:
+                tile = image_rgb[top:min(top + tile_size, height), left:min(left + tile_size, width)]
+                if tile.size == 0:
+                    continue
+                result = model.predict(
+                    tile, conf=conf, imgsz=tile_inference_size, verbose=False
+                )[0]
+                tile_count += 1
+                if result.boxes is None or len(result.boxes) == 0:
+                    continue
+                xyxy = result.boxes.xyxy.cpu().numpy()
+                classes = result.boxes.cls.int().cpu().tolist()
+                confidences = result.boxes.conf.cpu().tolist()
+                for box, class_id, confidence in zip(xyxy, classes, confidences):
+                    x1, y1, x2, y2 = [float(v) for v in box]
+                    detections.append({
+                        "box": [x1 + left, y1 + top, x2 + left, y2 + top],
+                        "class_id": int(class_id),
+                        "confidence": float(confidence),
+                    })
+
+    if use_tiles:
+        detections = class_aware_nms(detections, iou_threshold=0.45)
+
+    annotated_bgr = cv2.cvtColor(image_rgb.copy(), cv2.COLOR_RGB2BGR)
     counts: Counter = Counter()
-    rows: list[dict[str, float]] = []
-    boxes = result.boxes
-    if boxes is None or len(boxes) == 0:
-        return counts, rows
-    classes = boxes.cls.int().cpu().tolist()
-    confidences = boxes.conf.cpu().tolist()
-    for class_id, confidence in zip(classes, confidences):
-        label = names.get(int(class_id), f"kelas_{class_id}")
+    rows: list[dict[str, Any]] = []
+    palette = [(255, 90, 30), (255, 210, 0), (80, 200, 120), (200, 80, 200)]
+    for det in detections:
+        x1, y1, x2, y2 = [int(round(v)) for v in det["box"]]
+        class_id = int(det["class_id"])
+        confidence = float(det["confidence"])
+        label = names.get(class_id, f"kelas_{class_id}")
+        color = palette[class_id % len(palette)]
+        x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
+        y1, y2 = max(0, min(height - 1, y1)), max(0, min(height - 1, y2))
+        cv2.rectangle(annotated_bgr, (x1, y1), (x2, y2), color, 2)
+        caption = f"{label} {confidence:.2f}"
+        (tw, th), baseline = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        label_top = max(0, y1 - th - baseline - 6)
+        cv2.rectangle(annotated_bgr, (x1, label_top), (min(width - 1, x1 + tw + 8), y1), color, -1)
+        cv2.putText(annotated_bgr, caption, (x1 + 4, max(th + 1, y1 - baseline - 3)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
         counts[label] += 1
-        rows.append({"class_id": int(class_id), "kelas": label, "confidence": float(confidence)})
-    return counts, rows
+        rows.append({"class_id": class_id, "kelas": label, "confidence": round(confidence, 4),
+                     "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+
+    return annotated_bgr, counts, rows, tile_count
 
 
 def to_browser_mp4(input_path: str) -> str:
@@ -329,8 +437,9 @@ with st.sidebar:
         help="Opsi cadangan jika tautan Google Drive belum disetel.",
     )
     refresh_model = st.button("↻ Muat ulang model dari Drive", use_container_width=True)
-    conf = st.slider("Confidence threshold", 0.05, 0.90, 0.25, 0.05)
-    imgsz = st.select_slider("Ukuran inferensi", options=[320, 416, 512, 640, 768], value=640)
+    conf = st.slider("Confidence threshold", 0.05, 0.90, 0.10, 0.05)
+    imgsz = st.select_slider("Ukuran inferensi video", options=[512, 640, 768, 960], value=640)
+    st.caption("Untuk foto dengan kendaraan kecil/jauh, gunakan mode tile di bawah hasil upload.")
     st.divider()
     st.subheader("Penghitungan video")
     line_orientation = st.selectbox(
@@ -403,11 +512,29 @@ with image_tab:
         try:
             pil_image = ImageOps.exif_transpose(Image.open(image_upload)).convert("RGB")
             image_array = np.asarray(pil_image)
-            with st.spinner("Model sedang mendeteksi objek..."):
-                result = model.predict(image_array, conf=conf, imgsz=imgsz, verbose=False)[0]
-            annotated_bgr = result.plot()
+            st.markdown("**Pengaturan deteksi gambar**")
+            use_tiles = st.checkbox(
+                "Mode objek kecil (potong gambar bertumpang tindih)",
+                value=True,
+                help="Memecah foto resolusi tinggi menjadi beberapa area agar kendaraan kecil/jauh tampak lebih besar saat diproses. Proses lebih lambat, dan tidak menjamin semua objek benar terdeteksi.",
+            )
+            tile_size = st.select_slider(
+                "Ukuran area potongan", options=[512, 640, 768, 896], value=768,
+                disabled=not use_tiles,
+            )
+            with st.spinner("Model sedang mendeteksi objek pada gambar..."):
+                annotated_bgr, counts, rows, tile_count = predict_image_with_tiles(
+                    model=model,
+                    image_rgb=image_array,
+                    names=names,
+                    conf=conf,
+                    use_tiles=use_tiles,
+                    tile_size=int(tile_size),
+                    tile_overlap=0.25,
+                    full_image_size=max(640, int(imgsz)),
+                    tile_inference_size=640,
+                )
             annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
-            counts, rows = prediction_counts(result, names)
             left, right = st.columns(2)
             with left:
                 st.markdown("**Gambar asli**")
@@ -420,10 +547,11 @@ with image_tab:
             c1.metric("Kendaraan terdeteksi", counts.get(names.get(vehicle_id, "kendaraan"), 0))
             c2.metric("Helm terdeteksi", counts.get(names.get(helmet_id, "helm"), 0))
             c3.metric("Total bounding box", sum(counts.values()))
+            st.caption(f"Mode: {'tile / objek kecil' if use_tiles else 'seluruh gambar'} · area diproses: {tile_count} · confidence minimum: {conf:.2f}")
             if rows:
                 st.dataframe(rows, use_container_width=True, hide_index=True)
             else:
-                st.warning("Tidak ada objek terdeteksi. Coba turunkan confidence threshold di sidebar.")
+                st.warning("Tidak ada objek terdeteksi. Coba mode tile, periksa resolusi gambar, atau gunakan foto yang objeknya lebih dekat. Jika tetap kosong, model perlu data training yang lebih representatif.")
             ok, encoded = cv2.imencode(".jpg", annotated_bgr)
             if ok:
                 st.download_button("⬇️ Download hasil gambar", encoded.tobytes(), file_name="smart_traffic_detection.jpg", mime="image/jpeg")
@@ -473,7 +601,7 @@ with about_tab:
     st.info("Model ini mendeteksi kategori `kendaraan` secara umum dan objek `helm`. Model belum membedakan motor/mobil/bus/truk dan belum menyimpulkan kepatuhan penggunaan helm.")
     st.markdown("**Catatan evaluasi proyek**")
     st.write("Hasil evaluasi Colab sebelumnya: validation mAP50 92,21% dan test mAP50 93,53%. Nilai tersebut adalah mAP50 keseluruhan, bukan akurasi per kelas. AP50 kendaraan pada test sebelumnya 87,06%; karena itu target 91% per kelas belum tercapai.")
-    st.write("Dataset awal berisi 100 frame dari tiga video. Label kendaraan dibuat sebagai pseudo-label gerakan CCTV dan perlu audit manual. Hasil website pada gambar internet merupakan uji tambahan, bukan test set independen resmi.")
+    st.write("Dataset awal berisi 100 frame dari tiga video. Label kendaraan dibuat sebagai pseudo-label gerakan CCTV dan perlu audit manual. Mode tile pada tab Uji Gambar adalah strategi inferensi untuk membantu objek kecil/jauh; strategi ini tidak mengubah bobot model dan tidak menggantikan kebutuhan data latih yang lebih beragam.")
 
 st.markdown("---")
 st.caption("Smart Traffic System · Prototype Pengolahan Citra · Gunakan gambar/video yang boleh kamu pakai untuk pengujian.")
